@@ -1,0 +1,104 @@
+name: OMJN history migration export
+
+on:
+  push:
+    branches: [omjn-migration-export]
+    paths: [".github/workflows/omjn-migration-export.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/omjn-migration-export'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_MAIN: 6fbab527ad3e341e17ec411620460b08b9eeb88c
+      SOURCE_PHASE1: da34a7e67b310e6417e16661fa90a9bdfdb7e1b0
+      SOURCE_PHASE2: 4f44512dd3519c78d014509eb9284cbdc3f1f573
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install history filter in isolated environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/filter-env"
+          "$RUNNER_TEMP/filter-env/bin/pip" install --disable-pip-version-check git-filter-repo==2.47.0
+      - name: Export only three pinned OMJN histories
+        shell: bash
+        run: |
+          set -euo pipefail
+          bare="$RUNNER_TEMP/omjn-filtered.git"
+          out="$RUNNER_TEMP/omjn-migration"
+          mkdir "$out"
+          git init --bare "$bare"
+          git -C "$bare" fetch --no-tags "$GITHUB_WORKSPACE" \
+            "$SOURCE_MAIN:refs/heads/main" \
+            "$SOURCE_PHASE1:refs/heads/omjn-phase1-stabilization" \
+            "$SOURCE_PHASE2:refs/heads/omjn-phase2-deployment"
+          git -C "$bare" symbolic-ref HEAD refs/heads/main
+          # Keep existing OMJN/ nesting for migration equivalence; adapt later.
+          # Exclude archive/dependency files from all rewritten history.
+          cd "$bare"
+          "$RUNNER_TEMP/filter-env/bin/git-filter-repo" --force --filename-callback '
+          if filename == b".github/workflows/omjn-test-playwright.yml":
+              return filename
+          if not filename.startswith(b"OMJN/"):
+              return None
+          parts = filename.lower().split(b"/")
+          if any(p in (b"node_modules", b"playwright-report", b"test-results", b".git", b"__pycache__") for p in parts):
+              return None
+          if filename.lower().endswith((b".zip", b".7z", b".rar", b".tar", b".gz", b".tgz")):
+              return None
+          return filename
+          '
+          git symbolic-ref HEAD refs/heads/main
+          git fsck --full --no-reflogs
+          git bundle create "$out/OMJN-history.bundle" refs/heads/main refs/heads/omjn-phase1-stabilization refs/heads/omjn-phase2-deployment
+          git bundle verify "$out/OMJN-history.bundle"
+          cp filter-repo/commit-map "$out/commit-map.txt"
+          export FILTERED_REPO="$bare" EXPORT_DIR="$out"
+          python3 - <<'PY'
+          import json, os, subprocess, pathlib
+          source = os.environ["GITHUB_WORKSPACE"]
+          target = os.environ["FILTERED_REPO"]
+          out = pathlib.Path(os.environ["EXPORT_DIR"])
+          def git(repo, *args):
+              return subprocess.check_output(["git","-C",repo,*args])
+          def tree(repo, ref):
+              rows = git(repo,"ls-tree","-rz",ref).split(b"\0")
+              return {row.split(b"\t",1)[1]: row.split(b"\t",1)[0] for row in rows if row}
+          def in_scope(name):
+              return name.startswith(b"OMJN/") or name == b".github/workflows/omjn-test-playwright.yml"
+          def allowed(name):
+              parts = name.lower().split(b"/")
+              return in_scope(name) and not any(p in (b"node_modules",b"playwright-report",b"test-results",b".git",b"__pycache__") for p in parts) and not name.lower().endswith((b".zip",b".7z",b".rar",b".tar",b".gz",b".tgz"))
+          refs = {"main":os.environ["SOURCE_MAIN"],"omjn-phase1-stabilization":os.environ["SOURCE_PHASE1"],"omjn-phase2-deployment":os.environ["SOURCE_PHASE2"]}
+          report = {}
+          for branch, old in refs.items():
+              # Exact path, mode and Git blob identity must be preserved at every tip.
+              # No current scoped file may be dropped, even if a filter would exclude it.
+              expected = {k:v for k,v in tree(source,old).items() if in_scope(k)}
+              actual = tree(target,branch)
+              assert expected == actual, f"Tip differs: {branch}, missing={len(expected.keys()-actual.keys())}, extra={len(actual.keys()-expected.keys())}"
+              report[branch] = {"original":old,"filtered":git(target,"rev-parse",branch).decode().strip(),"files":len(actual)}
+          commits = git(target,"rev-list","--all").decode().splitlines()
+          for commit in commits:
+              assert all(allowed(name) for name in tree(target,commit)), "Out-of-scope historical file at "+commit
+          report["reachable_commits"] = len(commits)
+          (out/"migration-report.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+          cd "$out"
+          sha256sum OMJN-history.bundle commit-map.txt migration-report.json > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload verified migration bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: omjn-filtered-history
+          path: ${{ runner.temp }}/omjn-migration/
+          if-no-files-found: error
+          retention-days: 30
