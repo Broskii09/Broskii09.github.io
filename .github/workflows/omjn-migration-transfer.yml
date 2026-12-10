@@ -1,0 +1,110 @@
+name: OMJN verified history transfer
+
+on:
+  push:
+    branches: [omjn-migration-export]
+    paths: [".github/workflows/omjn-migration-transfer.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: omjn-one-time-history-transfer
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    if: github.ref == 'refs/heads/omjn-migration-export'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Retrieve previously verified export
+        uses: actions/download-artifact@v4
+        with:
+          name: omjn-filtered-history
+          repository: Broskii09/Broskii09.github.io
+          run-id: 48233073322
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/omjn-migration
+      - name: Verify pinned bundle and branch identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/omjn-migration"
+          printf '%s\n' \
+            '95f8b4f99d6fbbe47a34522ea3a2ab8fd82d1b64ddbd8fd8ecc6e19dcaf51694  OMJN-history.bundle' \
+            '11d7cbfc6a0c2bf62f608ab0d0c7ddebd7bacbd8f9008fbee7c94f6fc12a4d23  commit-map.txt' \
+            '4268e5c4b8552ef0c953c668203f46bef66ec91084921eccfef005896bc6179c  migration-report.json' | sha256sum --check --strict
+          git init --bare "$RUNNER_TEMP/omjn-transfer.git"
+          git -C "$RUNNER_TEMP/omjn-transfer.git" bundle verify "$PWD/OMJN-history.bundle"
+          git -C "$RUNNER_TEMP/omjn-transfer.git" fetch --no-tags "$PWD/OMJN-history.bundle" \
+            refs/heads/main:refs/heads/main \
+            refs/heads/omjn-phase1-stabilization:refs/heads/omjn-phase1-stabilization \
+            refs/heads/omjn-phase2-deployment:refs/heads/omjn-phase2-deployment
+          cd "$RUNNER_TEMP/omjn-transfer.git"
+          git symbolic-ref HEAD refs/heads/main
+          git fsck --full --no-reflogs
+          test "$(git rev-parse refs/heads/main)" = b9d5d66e47f88a30617292b8aaa05b288fddcfed
+          test "$(git rev-parse refs/heads/omjn-phase1-stabilization)" = 64442bafce4935fcc83975ce32c8a5b79e710eac
+          test "$(git rev-parse refs/heads/omjn-phase2-deployment)" = 81c235c1678a2e8c47e8e41edf725b0b38a68dfe
+          test "$(git rev-list --all --count)" = 221
+          git show-ref --heads
+          echo "Verified 221 reachable commits and all three pinned branch tips."
+      - name: Atomically transfer three verified branches to empty OMJN repository
+        shell: bash
+        env:
+          OMJN_MIGRATION_TOKEN: ${{ secrets.OMJN_MIGRATION_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          test -n "$OMJN_MIGRATION_TOKEN" || { echo "Migration secret is missing"; exit 1; }
+          askpass="$(mktemp "$RUNNER_TEMP/omjn-askpass.XXXXXX")"
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$OMJN_MIGRATION_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass"
+          cd "$RUNNER_TEMP/omjn-transfer.git"
+          target="https://github.com/Broskii09/OMJN.git"
+          git -c credential.helper= ls-remote --refs "$target" > "$RUNNER_TEMP/omjn-remote-before.txt"
+          if test -s "$RUNNER_TEMP/omjn-remote-before.txt"; then
+            echo "Destination is not empty. Refusing to overwrite."
+            exit 1
+          fi
+          # Empty expected values enforce that each destination branch must not exist.
+          git -c credential.helper= push --atomic \
+            --force-with-lease=refs/heads/main: \
+            --force-with-lease=refs/heads/omjn-phase1-stabilization: \
+            --force-with-lease=refs/heads/omjn-phase2-deployment: \
+            "$target" \
+            refs/heads/main:refs/heads/main \
+            refs/heads/omjn-phase1-stabilization:refs/heads/omjn-phase1-stabilization \
+            refs/heads/omjn-phase2-deployment:refs/heads/omjn-phase2-deployment
+          git -c credential.helper= ls-remote --refs "$target" | sort > "$RUNNER_TEMP/omjn-remote-after.txt"
+          git show-ref --heads | tr ' ' '\t' | sort > "$RUNNER_TEMP/omjn-expected-refs.txt"
+          diff -u "$RUNNER_TEMP/omjn-expected-refs.txt" "$RUNNER_TEMP/omjn-remote-after.txt"
+          echo "All three remote branch tips exactly match the verified migration."
+      - name: Confirm remote history by independent read-only fetch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init --bare "$RUNNER_TEMP/omjn-remote-check.git"
+          cd "$RUNNER_TEMP/omjn-remote-check.git"
+          git fetch --no-tags https://github.com/Broskii09/OMJN.git \
+            refs/heads/main:refs/heads/main \
+            refs/heads/omjn-phase1-stabilization:refs/heads/omjn-phase1-stabilization \
+            refs/heads/omjn-phase2-deployment:refs/heads/omjn-phase2-deployment
+          git symbolic-ref HEAD refs/heads/main
+          git fsck --full --no-reflogs
+          test "$(git rev-list --all --count)" = 221
+          git show-ref --heads | tr ' ' '\t' | sort > "$RUNNER_TEMP/omjn-remote-check-refs.txt"
+          diff -u "$RUNNER_TEMP/omjn-expected-refs.txt" "$RUNNER_TEMP/omjn-remote-check-refs.txt"
+          echo "Remote history verified: 221 commits, 3 exact branch tips. No Pages configuration changed."
